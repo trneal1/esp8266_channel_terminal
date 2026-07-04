@@ -116,6 +116,19 @@ Publish to a named channel with `PUB <channel>\n`, then send one JSON object per
 {"cmd": "circle", "x": 160, "y": 120, "r": 30, "color": "#00FF00"}
 ```
 
+### Switching A Subscriber
+
+A subscriber may move an existing subscription to another channel without closing
+the TCP socket:
+
+```text
+SWITCH weather
+```
+
+The server removes that subscriber from its previous channel, attaches it to the
+new channel, and immediately sends the new channel's retained page. `SWITCH` is
+valid only after an initial `SUB <channel>` command.
+
 ### Device Status Messages
 
 The device publishes JSON objects to the status topic in response to events and queries:
@@ -218,12 +231,13 @@ Colors are accepted as:
 The device supports up to **8 display channels**. The button on GPIO4 cycles through them in order:
 
 1. Press button -> current channel stream closes, next channel stream opens
+   - With servers that support `SWITCH`, the existing stream is reused instead.
 2. A 2-second splash screen shows the new channel name
 3. The device resumes rendering commands from the new topic
 
 When the control channel delivers a new channel list, the device:
-- Closes the current display channel stream
-- Opens a stream for the selected channel
+- Switches the current display channel stream when possible
+- Reconnects the display stream if switching fails
 - Stays on the same channel index if it still exists, otherwise resets to channel 0
 
 ---

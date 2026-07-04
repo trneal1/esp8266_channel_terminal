@@ -60,6 +60,35 @@ class ChannelPageServerTests(unittest.IsolatedAsyncioTestCase):
             server.close()
             await server.wait_closed()
 
+    async def test_subscriber_switches_channel_on_same_socket(self) -> None:
+        channel_server = ChannelPageServer(gap_seconds=2.0, send_greeting=False)
+        channel_server.channels["ch1"] = Channel(name="ch1", retained=bytearray(b"one"))
+        channel_server.channels["ch2"] = Channel(name="ch2", retained=bytearray(b"two"))
+
+        server = await asyncio.start_server(channel_server.handle_client, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+
+        try:
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            writer.write(b"SUB ch1\n")
+            await writer.drain()
+            self.assertEqual(b"one", await reader.readexactly(3))
+
+            writer.write(b"SWITCH ch2\n")
+            await writer.drain()
+            self.assertEqual(b"two", await reader.readexactly(3))
+
+            channels = {
+                item["name"]: item["subscriber_count"]
+                for item in await channel_server.inspect_channels()
+            }
+            self.assertEqual(0, channels["ch1"])
+            self.assertEqual(1, channels["ch2"])
+        finally:
+            await close_stream_writer(writer)
+            server.close()
+            await server.wait_closed()
+
     def test_channel_list_auto_refreshes(self) -> None:
         page = render_channel_list([])
 

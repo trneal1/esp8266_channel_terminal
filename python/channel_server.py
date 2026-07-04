@@ -12,6 +12,7 @@ Protocol:
 
   Subscribe:
     SUB <channel>\n
+    SWITCH <channel>\n may be sent later on the same socket
 
 Behavior:
 
@@ -79,6 +80,13 @@ class Subscriber:
             return True
 
         return not data
+
+    def clear_queue(self) -> None:
+        while True:
+            try:
+                self.queue.get_nowait()
+            except asyncio.QueueEmpty:
+                return
 
 
 @dataclass
@@ -217,7 +225,7 @@ class ChannelPageServer:
             elif command == "SUB":
                 await self.handle_subscriber(reader, writer, channel)
             else:
-                await self.write_error(writer, f"unknown command: {command}")
+                await self.write_error(writer, "SWITCH is only valid on subscriber sockets")
 
         except ConnectionResetError:
             logging.info("connection reset peer=%s", peer)
@@ -236,6 +244,7 @@ class ChannelPageServer:
         Parse:
           PUB channel
           SUB channel
+          SWITCH channel
 
         The gap is intentionally not accepted from clients.
         """
@@ -247,13 +256,13 @@ class ChannelPageServer:
         parts = text.split()
 
         if len(parts) != 2:
-            raise ValueError("usage: PUB channel or SUB channel")
+            raise ValueError("usage: PUB channel, SUB channel, or SWITCH channel")
 
         command = parts[0].upper()
         channel_name = parts[1]
 
-        if command not in {"PUB", "SUB"}:
-            raise ValueError("command must be PUB or SUB")
+        if command not in {"PUB", "SUB", "SWITCH"}:
+            raise ValueError("command must be PUB, SUB, or SWITCH")
 
         if not channel_name:
             raise ValueError("channel name may not be empty")
@@ -370,7 +379,7 @@ class ChannelPageServer:
 
             await writer.drain()
 
-            client_closed_task = asyncio.create_task(reader.read(1))
+            client_closed_task = asyncio.create_task(reader.readline())
             subscriber.client_closed_task = client_closed_task
 
             while True:
@@ -386,11 +395,48 @@ class ChannelPageServer:
                             task.cancel()
 
                     if client_closed_task in done:
-                        data_from_client = client_closed_task.result()
-                        if not data_from_client:
+                        line_from_client = client_closed_task.result()
+                        if not line_from_client:
                             break
-                        client_closed_task = asyncio.create_task(reader.read(1))
+
+                        try:
+                            command, channel_name = self.parse_command(line_from_client)
+                        except ValueError as exc:
+                            await self.write_error(writer, str(exc))
+                            break
+
+                        if command != "SWITCH":
+                            await self.write_error(
+                                writer,
+                                "subscriber sockets accept only SWITCH channel",
+                            )
+                            break
+
+                        if queue_task.done():
+                            queue_task.result()
+                        subscriber.clear_queue()
+
+                        channel, retained = await self.switch_subscriber(
+                            subscriber,
+                            channel,
+                            channel_name,
+                        )
+
+                        if self.send_greeting:
+                            writer.write(
+                                f"OK subscribed channel={channel.name} "
+                                f"retained_bytes={len(retained)} "
+                                f"gap_seconds={self.gap_seconds:.3f}\n"
+                                .encode("utf-8")
+                            )
+
+                        if retained:
+                            writer.write(retained)
+                        await writer.drain()
+
+                        client_closed_task = asyncio.create_task(reader.readline())
                         subscriber.client_closed_task = client_closed_task
+                        continue
 
                     if queue_task not in done:
                         continue
@@ -416,6 +462,32 @@ class ChannelPageServer:
                 channel.subscribers.discard(subscriber)
 
             logging.info("subscriber stopped channel=%s", channel.name)
+
+    async def switch_subscriber(
+        self,
+        subscriber: Subscriber,
+        old_channel: Channel,
+        new_channel_name: str,
+    ) -> tuple[Channel, bytes]:
+        async with self.lock:
+            old_channel.subscribers.discard(subscriber)
+            subscriber.clear_queue()
+
+            new_channel = self.channels.get(new_channel_name)
+            if new_channel is None:
+                new_channel = Channel(name=new_channel_name)
+                self.channels[new_channel_name] = new_channel
+                logging.info("created channel=%s", new_channel_name)
+
+            new_channel.subscribers.add(subscriber)
+            retained = new_channel.snapshot()
+            logging.info(
+                "subscriber switched from channel=%s to channel=%s retained_bytes=%d",
+                old_channel.name,
+                new_channel.name,
+                len(retained),
+            )
+            return new_channel, retained
 
     @staticmethod
     async def write_error(writer: asyncio.StreamWriter, message: str) -> None:

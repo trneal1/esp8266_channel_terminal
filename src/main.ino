@@ -897,17 +897,31 @@ static bool connectChannelStream(ChannelBufferStream& stream,
     return true;
 }
 
+static bool switchChannelStream(ChannelBufferStream& stream, const char* channel) {
+    if (!stream.client.connected()) return false;
+
+    Serial.print(F("Switching display stream to: "));
+    Serial.println(channel);
+
+    size_t written = 0;
+    written += stream.client.print(F("SWITCH "));
+    written += stream.client.print(channel);
+    written += stream.client.print('\n');
+    if (written != strlen(channel) + 8) return false;
+
+    resetChannelStream(stream, channel);
+    return stream.client.connected();
+}
+
 static void activateChannel(uint8_t idx) {
     if (idx >= channelCount) return;
-    if (activeChannel >= 0 && activeChannel < (int8_t)channelCount) {
-        commandStream.client.stop();
-        Serial.print(F("Closed channel stream: ")); Serial.println(channels[activeChannel]);
-    }
     activeChannel = (int8_t)idx;
     const char* name = channels[activeChannel];
     Serial.print(F("Activating channel: ")); Serial.println(name);
     showChannelSplash(name);
-    connectChannelStream(commandStream, name, F("display"));
+    if (!switchChannelStream(commandStream, name)) {
+        connectChannelStream(commandStream, name, F("display"));
+    }
     char status[128];
     snprintf(status, sizeof(status),
              "{\"event\":\"channel\",\"name\":\"%s\",\"index\":%d}",

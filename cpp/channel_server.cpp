@@ -5,6 +5,7 @@
 //   <raw bytes until disconnect>
 //
 //   SUB <channel>\n
+//   SWITCH <channel>\n may be sent later on the same subscriber socket
 //
 // The server retains one page per channel. A publisher pause longer than --gap
 // seconds clears the retained page before appending the next received bytes.
@@ -201,6 +202,22 @@ struct Subscriber {
         return true;
     }
 
+    void replace_queue(const std::vector<std::vector<char>>& items) {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (closed) {
+                return;
+            }
+            queue.clear();
+            for (const auto& item : items) {
+                if (!item.empty()) {
+                    queue.push_back(item);
+                }
+            }
+        }
+        cv.notify_one();
+    }
+
     std::optional<std::vector<char>> wait_pop() {
         std::unique_lock<std::mutex> lock(mutex);
         cv.wait(lock, [&] { return !queue.empty(); });
@@ -272,8 +289,10 @@ public:
             auto channel = get_or_create_channel(channel_name);
             if (command == "PUB") {
                 handle_publisher(client, channel);
-            } else {
+            } else if (command == "SUB") {
                 handle_subscriber(client, channel);
+            } else {
+                write_error(client, "SWITCH is only valid on subscriber sockets");
             }
         } catch (const std::exception& exc) {
             write_error(client, exc.what());
@@ -336,12 +355,12 @@ private:
         std::string channel_name;
         std::string extra;
         if (!(in >> command >> channel_name) || (in >> extra)) {
-            throw std::runtime_error("usage: PUB channel or SUB channel");
+            throw std::runtime_error("usage: PUB channel, SUB channel, or SWITCH channel");
         }
         std::transform(command.begin(), command.end(), command.begin(),
                        [](unsigned char ch) { return static_cast<char>(std::toupper(ch)); });
-        if (command != "PUB" && command != "SUB") {
-            throw std::runtime_error("command must be PUB or SUB");
+        if (command != "PUB" && command != "SUB" && command != "SWITCH") {
+            throw std::runtime_error("command must be PUB, SUB, or SWITCH");
         }
         if (channel_name.empty()) {
             throw std::runtime_error("channel name may not be empty");
@@ -447,11 +466,25 @@ private:
         }
 
         if (ok) {
-            std::thread([subscriber] {
-                char ignored = 0;
+            std::thread([this, subscriber] {
                 while (true) {
-                    int received = recv(subscriber->sock, &ignored, 1, 0);
-                    if (received <= 0) {
+                    std::string line;
+                    if (!read_line(subscriber->sock, line)) {
+                        subscriber->close();
+                        return;
+                    }
+                    if (line.size() > MAX_COMMAND_LINE) {
+                        subscriber->close();
+                        return;
+                    }
+                    try {
+                        auto [command, channel_name] = parse_command(line);
+                        if (command != "SWITCH") {
+                            subscriber->close();
+                            return;
+                        }
+                        switch_subscriber(subscriber, channel_name);
+                    } catch (const std::exception&) {
                         subscriber->close();
                         return;
                     }
@@ -481,6 +514,53 @@ private:
             }
         }
         std::cout << "subscriber stopped channel=" << channel->name << "\n";
+    }
+
+    void switch_subscriber(const std::shared_ptr<Subscriber>& subscriber,
+                           const std::string& channel_name) {
+        std::shared_ptr<Channel> channel;
+        std::vector<char> retained;
+        std::size_t retained_size = 0;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            for (auto& [_, item] : channels_) {
+                item->subscribers.erase(
+                    std::remove_if(item->subscribers.begin(), item->subscribers.end(),
+                                   [&](const std::weak_ptr<Subscriber>& weak) {
+                                       auto locked = weak.lock();
+                                       return !locked || locked == subscriber || locked->closed;
+                                   }),
+                    item->subscribers.end());
+            }
+
+            auto& slot = channels_[channel_name];
+            if (!slot) {
+                slot = std::make_shared<Channel>(channel_name);
+                std::cout << "created channel=" << channel_name << "\n";
+            }
+            channel = slot;
+            retained = channel->retained;
+            retained_size = retained.size();
+
+            std::vector<std::vector<char>> items;
+            if (send_greeting_) {
+                std::ostringstream greeting;
+                greeting << "OK subscribed channel=" << channel->name
+                         << " retained_bytes=" << retained.size()
+                         << " gap_seconds=" << std::fixed << std::setprecision(3)
+                         << gap_seconds_ << "\n";
+                std::string text = greeting.str();
+                items.emplace_back(text.begin(), text.end());
+            }
+            if (!retained.empty()) {
+                items.push_back(std::move(retained));
+            }
+            subscriber->replace_queue(items);
+            channel->subscribers.push_back(subscriber);
+        }
+
+        std::cout << "subscriber switched channel=" << channel->name
+                  << " retained_bytes=" << retained_size << "\n";
     }
 
     static void write_error(socket_t client, const std::string& message) {
