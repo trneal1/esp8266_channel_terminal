@@ -55,6 +55,7 @@ constexpr std::size_t MAX_COMMAND_LINE = 4096;
 constexpr std::size_t PUBLISH_READ_SIZE = 4096;
 constexpr std::size_t SUBSCRIBER_QUEUE_LIMIT = 256;
 constexpr std::size_t HTTP_READ_LIMIT = 8192;
+constexpr std::size_t HTTP_BODY_LIMIT = 65536;
 
 using clock_type = std::chrono::steady_clock;
 
@@ -114,6 +115,30 @@ std::string html_escape(const std::string& text) {
         }
     }
     return out;
+}
+
+std::string json_escape(const std::string& text) {
+    std::ostringstream out;
+    for (unsigned char ch : text) {
+        switch (ch) {
+        case '\\': out << "\\\\"; break;
+        case '"': out << "\\\""; break;
+        case '\b': out << "\\b"; break;
+        case '\f': out << "\\f"; break;
+        case '\n': out << "\\n"; break;
+        case '\r': out << "\\r"; break;
+        case '\t': out << "\\t"; break;
+        default:
+            if (ch < 0x20) {
+                out << "\\u" << std::hex << std::setw(4) << std::setfill('0')
+                    << static_cast<int>(ch) << std::dec;
+            } else {
+                out << static_cast<char>(ch);
+            }
+            break;
+        }
+    }
+    return out.str();
 }
 
 bool is_unreserved_url_char(unsigned char ch) {
@@ -322,6 +347,96 @@ public:
         return detail;
     }
 
+    void create_channel(const std::string& name, const std::vector<char>& retained = {}) {
+        validate_channel_name(name);
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (channels_.find(name) != channels_.end()) {
+            throw std::runtime_error("channel already exists");
+        }
+
+        auto channel = std::make_shared<Channel>(name);
+        channel->retained = retained;
+        if (!retained.empty()) {
+            channel->last_publish_time = clock_type::now();
+        }
+        channels_[name] = channel;
+        std::cout << "created channel=" << name << "\n";
+    }
+
+    void update_channel(const std::string& old_name,
+                        const std::string& new_name,
+                        const std::vector<char>& retained) {
+        validate_channel_name(new_name);
+        std::vector<std::shared_ptr<Subscriber>> subscribers;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto found = channels_.find(old_name);
+            if (found == channels_.end()) {
+                throw std::runtime_error("channel does not exist");
+            }
+            if (new_name != old_name && channels_.find(new_name) != channels_.end()) {
+                throw std::runtime_error("channel already exists");
+            }
+
+            auto channel = found->second;
+            if (new_name != old_name) {
+                channels_.erase(found);
+                channel->name = new_name;
+                channels_[new_name] = channel;
+                std::cout << "renamed channel=" << old_name
+                          << " to channel=" << new_name << "\n";
+            }
+
+            channel->retained = retained;
+            channel->last_publish_time = retained.empty()
+                ? std::optional<clock_type::time_point>{}
+                : std::optional<clock_type::time_point>{clock_type::now()};
+
+            prune_closed_subscribers_locked();
+            for (auto it = channel->subscribers.begin(); it != channel->subscribers.end();) {
+                if (auto subscriber = it->lock()) {
+                    subscribers.push_back(subscriber);
+                    ++it;
+                } else {
+                    it = channel->subscribers.erase(it);
+                }
+            }
+        }
+
+        std::vector<std::vector<char>> items;
+        if (!retained.empty()) {
+            items.push_back(retained);
+        }
+        for (const auto& subscriber : subscribers) {
+            subscriber->replace_queue(items);
+        }
+    }
+
+    void delete_channel(const std::string& name) {
+        std::vector<std::shared_ptr<Subscriber>> subscribers;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            auto found = channels_.find(name);
+            if (found == channels_.end()) {
+                throw std::runtime_error("channel does not exist");
+            }
+
+            auto channel = found->second;
+            for (const auto& weak : channel->subscribers) {
+                if (auto subscriber = weak.lock()) {
+                    subscribers.push_back(subscriber);
+                }
+            }
+            channel->subscribers.clear();
+            channels_.erase(found);
+        }
+
+        for (const auto& subscriber : subscribers) {
+            subscriber->close();
+        }
+        std::cout << "deleted channel=" << name << "\n";
+    }
+
 private:
     std::shared_ptr<Channel> get_or_create_channel(const std::string& name) {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -362,6 +477,11 @@ private:
         if (command != "PUB" && command != "SUB" && command != "SWITCH") {
             throw std::runtime_error("command must be PUB, SUB, or SWITCH");
         }
+        validate_channel_name(channel_name);
+        return {command, channel_name};
+    }
+
+    static void validate_channel_name(const std::string& channel_name) {
         if (channel_name.empty()) {
             throw std::runtime_error("channel name may not be empty");
         }
@@ -370,7 +490,6 @@ private:
                 throw std::runtime_error("channel name may not contain whitespace");
             }
         }
-        return {command, channel_name};
     }
 
     void handle_publisher(socket_t client, const std::shared_ptr<Channel>& channel) {
@@ -598,12 +717,17 @@ private:
     std::map<std::string, std::shared_ptr<Channel>> channels_;
 };
 
-std::string render_page(const std::string& title, const std::string& body) {
+std::string render_page(const std::string& title,
+                        const std::string& body,
+                        bool auto_refresh = true) {
+    const std::string refresh = auto_refresh
+        ? "  <meta http-equiv=\"refresh\" content=\"2\">\n"
+        : "";
     return "<!doctype html>\n"
            "<html lang=\"en\">\n"
            "<head>\n"
            "  <meta charset=\"utf-8\">\n"
-           "  <meta http-equiv=\"refresh\" content=\"2\">\n"
+           + refresh +
            "  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n"
            "  <title>" + html_escape(title) + " - Channel Inspector</title>\n"
            "  <style>\n"
@@ -614,12 +738,22 @@ std::string render_page(const std::string& title, const std::string& body) {
            "    h1 { margin: 0; font-size: 22px; }\n"
            "    h2 { margin: 0 0 14px; font-size: 19px; }\n"
            "    a { color: #0a638d; }\n"
+           "    form { margin: 0; }\n"
+           "    label { display: block; margin: 0 0 6px; font-weight: 700; font-size: 13px; color: #33485d; }\n"
+           "    input, textarea { box-sizing: border-box; width: 100%; border: 1px solid #b9c6d3; border-radius: 6px; padding: 9px; font: inherit; }\n"
+           "    textarea { min-height: 260px; resize: vertical; font-family: Consolas, monospace; }\n"
            "    table { width: 100%; border-collapse: collapse; background: white; box-shadow: 0 1px 4px rgba(20,35,50,.12); }\n"
            "    th, td { text-align: left; padding: 10px; border-bottom: 1px solid #d9e1e8; vertical-align: top; }\n"
            "    th { background: #e8eef4; font-size: 13px; }\n"
-           "    .button { display: inline-block; border: 0; background: #0a638d; color: white; padding: 8px 11px; border-radius: 6px; text-decoration: none; font-size: 14px; }\n"
+           "    .button { display: inline-block; border: 0; background: #0a638d; color: white; padding: 8px 11px; border-radius: 6px; text-decoration: none; font-size: 14px; cursor: pointer; }\n"
            "    .secondary { background: #52616f; }\n"
+           "    .danger { background: #a82727; }\n"
            "    .empty, .panel { background: white; padding: 16px; box-shadow: 0 1px 4px rgba(20,35,50,.12); }\n"
+           "    .panel { margin: 0 0 18px; }\n"
+           "    .error { background: #fff0f0; border-left: 4px solid #a82727; padding: 12px; margin: 0 0 14px; }\n"
+           "    .field { margin: 0 0 12px; }\n"
+           "    .actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }\n"
+           "    .row-actions { display: flex; gap: 8px; flex-wrap: wrap; }\n"
            "    .meta { display: flex; gap: 14px; flex-wrap: wrap; margin: 0 0 14px; color: #425365; font-size: 14px; }\n"
            "    pre { margin: 0; padding: 14px; overflow: auto; background: #111820; color: #e9f0f7; min-height: 180px; white-space: pre-wrap; word-break: break-word; }\n"
            "  </style>\n"
@@ -628,34 +762,137 @@ std::string render_page(const std::string& title, const std::string& body) {
            "</html>";
 }
 
-std::string render_channel_list(const std::vector<ChannelSummary>& channels) {
+std::string render_error_page(const std::string& message, const std::string& back_href = "/") {
+    return render_page("Error",
+        "<p><a class=\"button secondary\" href=\"" + html_escape(back_href) + "\">Back</a></p>"
+        "<div class=\"error\">" + html_escape(message) + "</div>",
+        false);
+}
+
+std::string render_channel_form(const std::string& title,
+                                const std::string& action,
+                                const std::string& name = "",
+                                const std::vector<char>& retained = {},
+                                const std::optional<std::string>& old_name = std::nullopt) {
+    std::string retained_text(retained.begin(), retained.end());
+    std::string old_name_input;
+    if (old_name) {
+        old_name_input = "<input type=\"hidden\" name=\"old_name\" value=\"" +
+            html_escape(*old_name) + "\">";
+    }
+
+    return render_page(title,
+        "<p><a class=\"button secondary\" href=\"/\">Back to channels</a></p>\n"
+        "<div class=\"panel\">\n"
+        "  <h2>" + html_escape(title) + "</h2>\n"
+        "  <form method=\"post\" action=\"" + html_escape(action) + "\">\n"
+        "    " + old_name_input + "\n"
+        "    <div class=\"field\"><label for=\"name\">Channel name</label>"
+        "<input id=\"name\" name=\"name\" value=\"" + html_escape(name) + "\" required></div>\n"
+        "    <div class=\"field\"><label for=\"retained\">Retained contents</label>"
+        "<textarea id=\"retained\" name=\"retained\">" + html_escape(retained_text) + "</textarea></div>\n"
+        "    <div class=\"actions\"><button class=\"button\" type=\"submit\">Save channel</button>"
+        "<a class=\"button secondary\" href=\"/\">Cancel</a></div>\n"
+        "  </form>\n"
+        "</div>",
+        false);
+}
+
+std::string render_channel_table(const std::vector<ChannelSummary>& channels) {
     if (channels.empty()) {
-        return render_page("Channels", "<h2>Active Channels</h2><div class=\"empty\">No channels have been created yet.</div>");
+        return "<h2>Active Channels</h2><div class=\"empty\">No channels have been created yet.</div>";
     }
 
     std::ostringstream rows;
+    const std::string delete_suffix = "/delete";
     for (const auto& channel : channels) {
+        std::string encoded_name = url_quote(channel.name);
         rows << "<tr>\n"
              << "  <td>" << html_escape(channel.name) << "</td>\n"
              << "  <td>" << channel.retained_bytes << "</td>\n"
              << "  <td>" << channel.subscriber_count << "</td>\n"
              << "  <td>" << (channel.publisher_active ? "yes" : "no") << "</td>\n"
              << "  <td>" << format_age(channel.seconds_since_publish) << "</td>\n"
-             << "  <td><a class=\"button\" href=\"/channel/" << url_quote(channel.name) << "\">View contents</a></td>\n"
+             << "  <td><div class=\"row-actions\">"
+             << "<a class=\"button\" href=\"/channel/" << encoded_name << "\">View</a>"
+             << "<a class=\"button secondary\" href=\"/channel/" << encoded_name << "/edit\">Edit</a>"
+             << "<form method=\"post\" action=\"/channel/" << encoded_name << delete_suffix << "\">"
+             << "<button class=\"button danger\" type=\"submit\">Delete</button></form>"
+             << "</div></td>\n"
              << "</tr>";
     }
 
-    return render_page("Channels",
+    return
         "<h2>Active Channels</h2>\n"
         "<table><thead><tr><th>Name</th><th>Retained Bytes</th><th>Subscribers</th>"
-        "<th>Publishing</th><th>Last Publish</th><th>Contents</th></tr></thead><tbody>" +
-        rows.str() + "</tbody></table>");
+        "<th>Publishing</th><th>Last Publish</th><th>Actions</th></tr></thead><tbody>" +
+        rows.str() + "</tbody></table>";
+}
+
+std::string render_channel_list(const std::vector<ChannelSummary>& channels) {
+    const std::string new_channel =
+        "<div class=\"panel\">\n"
+        "  <h2>Add Channel</h2>\n"
+        "  <form method=\"post\" action=\"/channels\">\n"
+        "    <div class=\"field\"><label for=\"name\">Channel name</label>"
+        "<input id=\"name\" name=\"name\" required></div>\n"
+        "    <div class=\"field\"><label for=\"retained\">Retained contents</label>"
+        "<textarea id=\"retained\" name=\"retained\"></textarea></div>\n"
+        "    <div class=\"actions\"><button class=\"button\" type=\"submit\">Add channel</button></div>\n"
+        "  </form>\n"
+        "</div>";
+    const std::string live_refresh =
+        "<script>\n"
+        "(() => {\n"
+        "  const target = document.getElementById(\"active-channels\");\n"
+        "  if (!target) return;\n"
+        "  const escapeHtml = (value) => String(value)\n"
+        "    .replaceAll(\"&\", \"&amp;\")\n"
+        "    .replaceAll(\"<\", \"&lt;\")\n"
+        "    .replaceAll(\">\", \"&gt;\")\n"
+        "    .replaceAll('\"', \"&quot;\")\n"
+        "    .replaceAll(\"'\", \"&#x27;\");\n"
+        "  const age = (seconds) => seconds === null ? \"never\" : `${Number(seconds).toFixed(1)}s ago`;\n"
+        "  const row = (channel) => {\n"
+        "    const name = String(channel.name);\n"
+        "    const encoded = encodeURIComponent(name);\n"
+        "    return `<tr>\n"
+        "  <td>${escapeHtml(name)}</td>\n"
+        "  <td>${channel.retained_bytes}</td>\n"
+        "  <td>${channel.subscriber_count}</td>\n"
+        "  <td>${channel.publisher_active ? \"yes\" : \"no\"}</td>\n"
+        "  <td>${age(channel.seconds_since_publish)}</td>\n"
+        "  <td><div class=\"row-actions\"><a class=\"button\" href=\"/channel/${encoded}\">View</a><a class=\"button secondary\" href=\"/channel/${encoded}/edit\">Edit</a><form method=\"post\" action=\"/channel/${encoded}/delete\"><button class=\"button danger\" type=\"submit\">Delete</button></form></div></td>\n"
+        "</tr>`;\n"
+        "  };\n"
+        "  const render = (channels) => {\n"
+        "    if (!channels.length) return '<h2>Active Channels</h2><div class=\"empty\">No channels have been created yet.</div>';\n"
+        "    return `<h2>Active Channels</h2><table><thead><tr><th>Name</th><th>Retained Bytes</th><th>Subscribers</th><th>Publishing</th><th>Last Publish</th><th>Actions</th></tr></thead><tbody>${channels.map(row).join(\"\")}</tbody></table>`;\n"
+        "  };\n"
+        "  const refresh = async () => {\n"
+        "    try {\n"
+        "      const response = await fetch(\"/channels.json\", { cache: \"no-store\" });\n"
+        "      if (!response.ok) return;\n"
+        "      target.innerHTML = render(await response.json());\n"
+        "    } catch {\n"
+        "    }\n"
+        "  };\n"
+        "  setInterval(refresh, 2000);\n"
+        "})();\n"
+        "</script>";
+
+    return render_page("Channels",
+        new_channel +
+        "<section id=\"active-channels\">" + render_channel_table(channels) + "</section>\n" +
+        live_refresh,
+        false);
 }
 
 std::string render_channel_contents(const ChannelDetail& channel) {
     std::string retained_text(channel.retained.begin(), channel.retained.end());
     std::ostringstream body;
-    body << "<p><a class=\"button secondary\" href=\"/\">Back to channels</a></p>\n"
+    body << "<p><a class=\"button secondary\" href=\"/\">Back to channels</a> "
+         << "<a class=\"button\" href=\"/channel/" << url_quote(channel.name) << "/edit\">Edit channel</a></p>\n"
          << "<h2>" << html_escape(channel.name) << "</h2>\n"
          << "<div class=\"meta\">"
          << "<span>" << channel.retained.size() << " retained byte(s)</span>"
@@ -665,6 +902,30 @@ std::string render_channel_contents(const ChannelDetail& channel) {
          << "</div>\n"
          << "<pre>" << html_escape(retained_text) << "</pre>";
     return render_page(channel.name, body.str());
+}
+
+std::string render_channel_summaries_json(const std::vector<ChannelSummary>& channels) {
+    std::ostringstream out;
+    out << "[";
+    for (std::size_t i = 0; i < channels.size(); ++i) {
+        const auto& channel = channels[i];
+        if (i != 0) {
+            out << ",";
+        }
+        out << "{\"name\":\"" << json_escape(channel.name) << "\""
+            << ",\"retained_bytes\":" << channel.retained_bytes
+            << ",\"subscriber_count\":" << channel.subscriber_count
+            << ",\"publisher_active\":" << (channel.publisher_active ? "true" : "false")
+            << ",\"seconds_since_publish\":";
+        if (channel.seconds_since_publish) {
+            out << std::fixed << std::setprecision(6) << *channel.seconds_since_publish;
+        } else {
+            out << "null";
+        }
+        out << "}";
+    }
+    out << "]";
+    return out.str();
 }
 
 std::string render_not_found(const std::string& path) {
@@ -688,6 +949,124 @@ void write_http_response(socket_t client,
              << "Connection: close\r\n\r\n"
              << body;
     send_all(client, response.str());
+}
+
+void write_http_redirect(socket_t client, const std::string& location) {
+    std::ostringstream response;
+    response << "HTTP/1.1 303 See Other\r\n"
+             << "Location: " << location << "\r\n"
+             << "Content-Length: 0\r\n"
+             << "Cache-Control: no-store, no-cache, must-revalidate, max-age=0\r\n"
+             << "Pragma: no-cache\r\n"
+             << "Expires: 0\r\n"
+             << "Connection: close\r\n\r\n";
+    send_all(client, response.str());
+}
+
+std::map<std::string, std::string> parse_http_headers(const std::string& request) {
+    std::map<std::string, std::string> headers;
+    std::size_t start = request.find("\r\n");
+    if (start == std::string::npos) {
+        return headers;
+    }
+    start += 2;
+
+    while (start < request.size()) {
+        std::size_t end = request.find("\r\n", start);
+        if (end == std::string::npos || end == start) {
+            break;
+        }
+
+        std::string line = request.substr(start, end - start);
+        std::size_t separator = line.find(':');
+        if (separator != std::string::npos) {
+            std::string name = trim_ascii(line.substr(0, separator));
+            std::string value = trim_ascii(line.substr(separator + 1));
+            std::transform(name.begin(), name.end(), name.begin(),
+                           [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+            headers[name] = value;
+        }
+        start = end + 2;
+    }
+
+    return headers;
+}
+
+bool has_prefix(const std::string& text, const std::string& prefix) {
+    return text.rfind(prefix, 0) == 0;
+}
+
+bool has_suffix(const std::string& text, const std::string& suffix) {
+    return text.size() >= suffix.size() &&
+        text.compare(text.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+std::string read_http_body(socket_t client,
+                           const std::map<std::string, std::string>& headers) {
+    auto length_header = headers.find("content-length");
+    std::size_t length = 0;
+    if (length_header != headers.end() && !length_header->second.empty()) {
+        length = static_cast<std::size_t>(std::stoul(length_header->second));
+    }
+    if (length > HTTP_BODY_LIMIT) {
+        throw std::runtime_error("form body is too large");
+    }
+
+    std::string body;
+    body.resize(length);
+    std::size_t offset = 0;
+    while (offset < length) {
+        int received = recv(
+            client,
+            &body[offset],
+            static_cast<int>(std::min<std::size_t>(length - offset, 4096)),
+            0);
+        if (received <= 0) {
+            throw std::runtime_error("incomplete form body");
+        }
+        offset += static_cast<std::size_t>(received);
+    }
+    return body;
+}
+
+std::map<std::string, std::string> parse_form_data(
+    socket_t client,
+    const std::map<std::string, std::string>& headers) {
+    auto content_type = headers.find("content-type");
+    if (content_type == headers.end() ||
+        content_type->second.find("application/x-www-form-urlencoded") == std::string::npos) {
+        throw std::runtime_error("form content type must be application/x-www-form-urlencoded");
+    }
+
+    std::string body = read_http_body(client, headers);
+    std::map<std::string, std::string> form;
+    std::size_t start = 0;
+    while (start <= body.size()) {
+        std::size_t end = body.find('&', start);
+        std::string pair = body.substr(start, end == std::string::npos ? std::string::npos : end - start);
+        std::size_t separator = pair.find('=');
+        std::string key = url_unquote(pair.substr(0, separator));
+        std::string value = separator == std::string::npos
+            ? ""
+            : url_unquote(pair.substr(separator + 1));
+        form[key] = value;
+        if (end == std::string::npos) {
+            break;
+        }
+        start = end + 1;
+    }
+    return form;
+}
+
+std::vector<char> to_bytes(const std::string& text) {
+    return std::vector<char>(text.begin(), text.end());
+}
+
+std::string form_value(const std::map<std::string, std::string>& form,
+                       const std::string& key,
+                       const std::string& fallback = "") {
+    auto found = form.find(key);
+    return found == form.end() ? fallback : found->second;
 }
 
 void handle_inspector_client(ChannelPageServer& server, socket_t client) {
@@ -718,18 +1097,94 @@ void handle_inspector_client(ChannelPageServer& server, socket_t client) {
         write_http_response(client, 400, "Bad Request", "bad request\n", "text/plain; charset=utf-8");
         return;
     }
-    if (method != "GET") {
-        write_http_response(client, 405, "Method Not Allowed", "GET only\n", "text/plain; charset=utf-8");
+    if (method != "GET" && method != "POST") {
+        write_http_response(client, 405, "Method Not Allowed", "GET or POST only\n", "text/plain; charset=utf-8");
         return;
     }
 
+    auto headers = parse_http_headers(request);
     std::string path = target.substr(0, target.find('?'));
+    const std::string prefix = "/channel/";
+    if (method == "POST") {
+        try {
+            auto form = parse_form_data(client, headers);
+
+            if (path == "/channels") {
+                server.create_channel(
+                    trim_ascii(form_value(form, "name")),
+                    to_bytes(form_value(form, "retained")));
+                write_http_redirect(client, "/");
+                return;
+            }
+
+            if (has_prefix(path, prefix) && has_suffix(path, "/edit")) {
+                std::string old_name = url_unquote(path.substr(
+                    prefix.size(),
+                    path.size() - prefix.size() - std::string("/edit").size()));
+                std::string form_old_name = form_value(form, "old_name", old_name);
+                if (form_old_name != old_name) {
+                    throw std::runtime_error("channel form target does not match request path");
+                }
+
+                std::string new_name = trim_ascii(form_value(form, "name"));
+                server.update_channel(old_name, new_name, to_bytes(form_value(form, "retained")));
+                write_http_redirect(client, "/channel/" + url_quote(new_name));
+                return;
+            }
+
+            if (has_prefix(path, prefix) && has_suffix(path, "/delete")) {
+                std::string name = url_unquote(path.substr(
+                    prefix.size(),
+                    path.size() - prefix.size() - std::string("/delete").size()));
+                server.delete_channel(name);
+                write_http_redirect(client, "/");
+                return;
+            }
+
+            write_http_response(client, 404, "Not Found", render_not_found(path));
+            return;
+        } catch (const std::exception& exc) {
+            write_http_response(client, 400, "Bad Request", render_error_page(exc.what()));
+            return;
+        }
+    }
+
     if (path == "/") {
         write_http_response(client, 200, "OK", render_channel_list(server.inspect_channels()));
         return;
     }
-    const std::string prefix = "/channel/";
-    if (path.rfind(prefix, 0) == 0) {
+    if (path == "/channels.json") {
+        write_http_response(
+            client,
+            200,
+            "OK",
+            render_channel_summaries_json(server.inspect_channels()),
+            "application/json; charset=utf-8");
+        return;
+    }
+    if (has_prefix(path, prefix)) {
+        if (has_suffix(path, "/edit")) {
+            std::string name = url_unquote(path.substr(
+                prefix.size(),
+                path.size() - prefix.size() - std::string("/edit").size()));
+            auto channel = server.inspect_channel(name);
+            if (!channel) {
+                write_http_response(client, 404, "Not Found", render_not_found(path));
+                return;
+            }
+            write_http_response(
+                client,
+                200,
+                "OK",
+                render_channel_form(
+                    "Edit Channel",
+                    "/channel/" + url_quote(name) + "/edit",
+                    name,
+                    channel->retained,
+                    name));
+            return;
+        }
+
         std::string name = url_unquote(path.substr(prefix.size()));
         auto channel = server.inspect_channel(name);
         if (!channel) {

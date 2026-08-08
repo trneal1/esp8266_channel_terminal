@@ -74,7 +74,7 @@
 // WiFi
 static const char* WIFI_SSID     = "TRNNET-2G";
 static const char* WIFI_PASSWORD = "ripcord1";
-static const char* WIFI_HOSTNAME = "esp_tft1";     // "" = SDK default
+static const char* WIFI_HOSTNAME = "esp_tft3";     // "" = SDK default
 
 // Channel buffer server
 static const char* CHANNEL_BUFFER_HOST = "t2.lan";

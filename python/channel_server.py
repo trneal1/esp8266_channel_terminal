@@ -38,11 +38,12 @@ Example:
 import argparse
 import asyncio
 import html
+import json
 import logging
 import time
 from dataclasses import dataclass, field
 from typing import Optional
-from urllib.parse import quote, unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 
 DEFAULT_GAP_SECONDS = 2.0
@@ -51,6 +52,7 @@ MAX_COMMAND_LINE = 4096
 PUBLISH_READ_SIZE = 4096
 SUBSCRIBER_QUEUE_LIMIT = 256
 HTTP_READ_LIMIT = 8192
+HTTP_BODY_LIMIT = 65536
 
 
 @dataclass(eq=False)
@@ -179,6 +181,65 @@ class ChannelPageServer:
                 ),
             }
 
+    async def create_channel(self, name: str, retained: bytes = b"") -> None:
+        self.validate_channel_name(name)
+        async with self.lock:
+            if name in self.channels:
+                raise ValueError("channel already exists")
+
+            channel = Channel(name=name, retained=bytearray(retained))
+            if retained:
+                channel.last_publish_time = time.monotonic()
+            self.channels[name] = channel
+            logging.info("created channel=%s", name)
+
+    async def update_channel(self, old_name: str, new_name: str, retained: bytes) -> None:
+        self.validate_channel_name(new_name)
+        async with self.lock:
+            channel = self.channels.get(old_name)
+            if channel is None:
+                raise ValueError("channel does not exist")
+
+            if new_name != old_name and new_name in self.channels:
+                raise ValueError("channel already exists")
+
+            if new_name != old_name:
+                del self.channels[old_name]
+                channel.name = new_name
+                self.channels[new_name] = channel
+                logging.info("renamed channel=%s to channel=%s", old_name, new_name)
+
+            channel.retained = bytearray(retained)
+            channel.last_publish_time = time.monotonic() if retained else None
+
+            for subscriber in list(channel.subscribers):
+                subscriber.clear_queue()
+                if retained:
+                    try:
+                        subscriber.queue.put_nowait(retained)
+                    except asyncio.QueueFull:
+                        channel.subscribers.discard(subscriber)
+                else:
+                    try:
+                        subscriber.queue.put_nowait(b"")
+                    except asyncio.QueueFull:
+                        channel.subscribers.discard(subscriber)
+
+    async def delete_channel(self, name: str) -> None:
+        async with self.lock:
+            channel = self.channels.pop(name, None)
+            if channel is None:
+                raise ValueError("channel does not exist")
+
+            for subscriber in list(channel.subscribers):
+                try:
+                    subscriber.queue.put_nowait(None)
+                except asyncio.QueueFull:
+                    pass
+
+            channel.subscribers.clear()
+            logging.info("deleted channel=%s", name)
+
     def prune_closed_subscribers_locked(self) -> None:
         for channel in self.channels.values():
             closed_subscribers = [
@@ -264,13 +325,17 @@ class ChannelPageServer:
         if command not in {"PUB", "SUB", "SWITCH"}:
             raise ValueError("command must be PUB, SUB, or SWITCH")
 
+        ChannelPageServer.validate_channel_name(channel_name)
+
+        return command, channel_name
+
+    @staticmethod
+    def validate_channel_name(channel_name: str) -> None:
         if not channel_name:
             raise ValueError("channel name may not be empty")
 
         if any(ch.isspace() for ch in channel_name):
             raise ValueError("channel name may not contain whitespace")
-
-        return command, channel_name
 
     async def handle_publisher(
         self,
@@ -506,12 +571,13 @@ def format_age(seconds: object) -> str:
     return f"{float(seconds):.1f}s ago"
 
 
-def render_page(title: str, body: str) -> bytes:
+def render_page(title: str, body: str, *, auto_refresh: bool = True) -> bytes:
+    refresh = '<meta http-equiv="refresh" content="2">' if auto_refresh else ""
     page = f"""<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta http-equiv="refresh" content="2">
+  {refresh}
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{html.escape(title)} - Channel Inspector</title>
   <style>
@@ -522,12 +588,22 @@ def render_page(title: str, body: str) -> bytes:
     h1 {{ margin: 0; font-size: 22px; }}
     h2 {{ margin: 0 0 14px; font-size: 19px; }}
     a {{ color: #0a638d; }}
+    form {{ margin: 0; }}
+    label {{ display: block; margin: 0 0 6px; font-weight: 700; font-size: 13px; color: #33485d; }}
+    input, textarea {{ box-sizing: border-box; width: 100%; border: 1px solid #b9c6d3; border-radius: 6px; padding: 9px; font: inherit; }}
+    textarea {{ min-height: 260px; resize: vertical; font-family: Consolas, monospace; }}
     table {{ width: 100%; border-collapse: collapse; background: white; box-shadow: 0 1px 4px rgba(20, 35, 50, 0.12); }}
     th, td {{ text-align: left; padding: 10px; border-bottom: 1px solid #d9e1e8; vertical-align: top; }}
     th {{ background: #e8eef4; font-size: 13px; }}
-    .button {{ display: inline-block; border: 0; background: #0a638d; color: white; padding: 8px 11px; border-radius: 6px; text-decoration: none; font-size: 14px; }}
+    .button {{ display: inline-block; border: 0; background: #0a638d; color: white; padding: 8px 11px; border-radius: 6px; text-decoration: none; font-size: 14px; cursor: pointer; }}
     .secondary {{ background: #52616f; }}
+    .danger {{ background: #a82727; }}
     .empty, .panel {{ background: white; padding: 16px; box-shadow: 0 1px 4px rgba(20, 35, 50, 0.12); }}
+    .panel {{ margin: 0 0 18px; }}
+    .error {{ background: #fff0f0; border-left: 4px solid #a82727; padding: 12px; margin: 0 0 14px; }}
+    .field {{ margin: 0 0 12px; }}
+    .actions {{ display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }}
+    .row-actions {{ display: flex; gap: 8px; flex-wrap: wrap; }}
     .meta {{ display: flex; gap: 14px; flex-wrap: wrap; margin: 0 0 14px; color: #425365; font-size: 14px; }}
     pre {{ margin: 0; padding: 14px; overflow: auto; background: #111820; color: #e9f0f7; min-height: 180px; white-space: pre-wrap; word-break: break-word; }}
   </style>
@@ -540,12 +616,57 @@ def render_page(title: str, body: str) -> bytes:
     return page.encode("utf-8")
 
 
-def render_channel_list(channels: list[dict[str, object]]) -> bytes:
+def render_error_page(message: str, back_href: str = "/") -> bytes:
+    return render_page(
+        "Error",
+        f"""<p><a class="button secondary" href="{html.escape(back_href)}">Back</a></p>
+<div class="error">{html.escape(message)}</div>""",
+        auto_refresh=False,
+    )
+
+
+def render_channel_form(
+    *,
+    title: str,
+    action: str,
+    name: str = "",
+    retained: bytes = b"",
+    old_name: str | None = None,
+) -> bytes:
+    text = retained.decode("utf-8", errors="replace")
+    old_name_input = (
+        f'<input type="hidden" name="old_name" value="{html.escape(old_name, quote=True)}">'
+        if old_name is not None
+        else ""
+    )
+    return render_page(
+        title,
+        f"""<p><a class="button secondary" href="/">Back to channels</a></p>
+<div class="panel">
+  <h2>{html.escape(title)}</h2>
+  <form method="post" action="{html.escape(action)}">
+    {old_name_input}
+    <div class="field">
+      <label for="name">Channel name</label>
+      <input id="name" name="name" value="{html.escape(name, quote=True)}" required>
+    </div>
+    <div class="field">
+      <label for="retained">Retained contents</label>
+      <textarea id="retained" name="retained">{html.escape(text)}</textarea>
+    </div>
+    <div class="actions">
+      <button class="button" type="submit">Save channel</button>
+      <a class="button secondary" href="/">Cancel</a>
+    </div>
+  </form>
+</div>""",
+        auto_refresh=False,
+    )
+
+
+def render_channel_table(channels: list[dict[str, object]]) -> str:
     if not channels:
-        return render_page(
-            "Channels",
-            '<h2>Active Channels</h2><div class="empty">No channels have been created yet.</div>',
-        )
+        return '<h2>Active Channels</h2><div class="empty">No channels have been created yet.</div>'
 
     rows = []
     for channel in channels:
@@ -558,19 +679,103 @@ def render_channel_list(channels: list[dict[str, object]]) -> bytes:
   <td>{channel["subscriber_count"]}</td>
   <td>{"yes" if channel["publisher_active"] else "no"}</td>
   <td>{format_age(channel["seconds_since_publish"])}</td>
-  <td><a class="button" href="/channel/{encoded_name}">View contents</a></td>
+  <td>
+    <div class="row-actions">
+      <a class="button" href="/channel/{encoded_name}">View</a>
+      <a class="button secondary" href="/channel/{encoded_name}/edit">Edit</a>
+      <form method="post" action="/channel/{encoded_name}/delete">
+        <button class="button danger" type="submit">Delete</button>
+      </form>
+    </div>
+  </td>
 </tr>"""
         )
 
-    return render_page(
-        "Channels",
-        f"""<h2>Active Channels</h2>
+    return f"""<h2>Active Channels</h2>
 <table>
   <thead>
-    <tr><th>Name</th><th>Retained Bytes</th><th>Subscribers</th><th>Publishing</th><th>Last Publish</th><th>Contents</th></tr>
+    <tr><th>Name</th><th>Retained Bytes</th><th>Subscribers</th><th>Publishing</th><th>Last Publish</th><th>Actions</th></tr>
   </thead>
   <tbody>{''.join(rows)}</tbody>
-</table>""",
+</table>"""
+
+
+def render_channel_list(channels: list[dict[str, object]]) -> bytes:
+    new_channel = """<div class="panel">
+  <h2>Add Channel</h2>
+  <form method="post" action="/channels">
+    <div class="field">
+      <label for="name">Channel name</label>
+      <input id="name" name="name" required>
+    </div>
+    <div class="field">
+      <label for="retained">Retained contents</label>
+      <textarea id="retained" name="retained"></textarea>
+    </div>
+    <div class="actions"><button class="button" type="submit">Add channel</button></div>
+  </form>
+</div>"""
+    live_refresh = """<script>
+(() => {
+  const target = document.getElementById("active-channels");
+  if (!target) return;
+
+  const escapeHtml = (value) => String(value)
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#x27;");
+  const age = (seconds) => seconds === null ? "never" : `${Number(seconds).toFixed(1)}s ago`;
+  const row = (channel) => {
+    const name = String(channel.name);
+    const encoded = encodeURIComponent(name);
+    return `<tr>
+  <td>${escapeHtml(name)}</td>
+  <td>${channel.retained_bytes}</td>
+  <td>${channel.subscriber_count}</td>
+  <td>${channel.publisher_active ? "yes" : "no"}</td>
+  <td>${age(channel.seconds_since_publish)}</td>
+  <td>
+    <div class="row-actions">
+      <a class="button" href="/channel/${encoded}">View</a>
+      <a class="button secondary" href="/channel/${encoded}/edit">Edit</a>
+      <form method="post" action="/channel/${encoded}/delete">
+        <button class="button danger" type="submit">Delete</button>
+      </form>
+    </div>
+  </td>
+</tr>`;
+  };
+  const render = (channels) => {
+    if (!channels.length) {
+      return '<h2>Active Channels</h2><div class="empty">No channels have been created yet.</div>';
+    }
+    return `<h2>Active Channels</h2>
+<table>
+  <thead>
+    <tr><th>Name</th><th>Retained Bytes</th><th>Subscribers</th><th>Publishing</th><th>Last Publish</th><th>Actions</th></tr>
+  </thead>
+  <tbody>${channels.map(row).join("")}</tbody>
+</table>`;
+  };
+  const refresh = async () => {
+    try {
+      const response = await fetch("/channels.json", { cache: "no-store" });
+      if (!response.ok) return;
+      target.innerHTML = render(await response.json());
+    } catch {
+    }
+  };
+  setInterval(refresh, 2000);
+})();
+</script>"""
+    return render_page(
+        "Channels",
+        f"""{new_channel}
+<section id="active-channels">{render_channel_table(channels)}</section>
+{live_refresh}""",
+        auto_refresh=False,
     )
 
 
@@ -580,7 +785,10 @@ def render_channel_contents(channel: dict[str, object]) -> bytes:
     text = retained.decode("utf-8", errors="replace")
     return render_page(
         name,
-        f"""<p><a class="button secondary" href="/">Back to channels</a></p>
+        f"""<p>
+  <a class="button secondary" href="/">Back to channels</a>
+  <a class="button" href="/channel/{quote(name, safe="")}/edit">Edit channel</a>
+</p>
 <h2>{html.escape(name)}</h2>
 <div class="meta">
   <span>{len(retained)} retained byte(s)</span>
@@ -624,6 +832,56 @@ async def write_http_response(
     await writer.drain()
 
 
+async def write_http_redirect(writer: asyncio.StreamWriter, location: str) -> None:
+    writer.write(
+        (
+            "HTTP/1.1 303 See Other\r\n"
+            f"Location: {location}\r\n"
+            "Content-Length: 0\r\n"
+            "Cache-Control: no-store, no-cache, must-revalidate, max-age=0\r\n"
+            "Pragma: no-cache\r\n"
+            "Expires: 0\r\n"
+            "Connection: close\r\n"
+            "\r\n"
+        ).encode("ascii")
+    )
+    await writer.drain()
+
+
+def parse_http_headers(request: bytes) -> dict[str, str]:
+    headers: dict[str, str] = {}
+    for raw_line in request.split(b"\r\n")[1:]:
+        if not raw_line:
+            continue
+
+        name, separator, value = raw_line.decode("ascii", errors="replace").partition(":")
+        if separator:
+            headers[name.strip().lower()] = value.strip()
+
+    return headers
+
+
+async def read_form_data(
+    reader: asyncio.StreamReader,
+    headers: dict[str, str],
+) -> dict[str, str]:
+    content_type = headers.get("content-type", "")
+    if "application/x-www-form-urlencoded" not in content_type:
+        raise ValueError("form content type must be application/x-www-form-urlencoded")
+
+    try:
+        length = int(headers.get("content-length", "0"))
+    except ValueError:
+        raise ValueError("invalid content length")
+
+    if length > HTTP_BODY_LIMIT:
+        raise ValueError("form body is too large")
+
+    body = await reader.readexactly(length) if length else b""
+    parsed = parse_qs(body.decode("utf-8"), keep_blank_values=True)
+    return {key: values[-1] if values else "" for key, values in parsed.items()}
+
+
 async def close_stream_writer(writer: asyncio.StreamWriter) -> None:
     writer.close()
 
@@ -640,22 +898,94 @@ async def handle_inspector_client(
             return
 
         request_line = request.split(b"\r\n", 1)[0].decode("ascii", errors="replace")
+        headers = parse_http_headers(request)
         parts = request_line.split()
         if len(parts) < 2:
             await write_http_response(writer, 400, "Bad Request", b"bad request\n")
             return
 
         method, target = parts[0], parts[1]
-        if method != "GET":
-            await write_http_response(writer, 405, "Method Not Allowed", b"GET only\n", content_type="text/plain; charset=utf-8")
+        if method not in {"GET", "POST"}:
+            await write_http_response(writer, 405, "Method Not Allowed", b"GET or POST only\n", content_type="text/plain; charset=utf-8")
             return
 
         path = urlsplit(target).path
+        if method == "POST":
+            try:
+                form = await read_form_data(reader, headers)
+
+                if path == "/channels":
+                    await server_obj.create_channel(
+                        form.get("name", "").strip(),
+                        form.get("retained", "").encode("utf-8"),
+                    )
+                    await write_http_redirect(writer, "/")
+                    return
+
+                if path.startswith("/channel/") and path.endswith("/edit"):
+                    old_name = unquote(path.removeprefix("/channel/").removesuffix("/edit"))
+                    form_old_name = form.get("old_name", old_name)
+                    if form_old_name != old_name:
+                        raise ValueError("channel form target does not match request path")
+
+                    new_name = form.get("name", "").strip()
+                    await server_obj.update_channel(
+                        old_name,
+                        new_name,
+                        form.get("retained", "").encode("utf-8"),
+                    )
+                    await write_http_redirect(writer, f"/channel/{quote(new_name, safe='')}")
+                    return
+
+                if path.startswith("/channel/") and path.endswith("/delete"):
+                    name = unquote(path.removeprefix("/channel/").removesuffix("/delete"))
+                    await server_obj.delete_channel(name)
+                    await write_http_redirect(writer, "/")
+                    return
+
+                await write_http_response(writer, 404, "Not Found", render_not_found(path))
+                return
+            except ValueError as exc:
+                await write_http_response(writer, 400, "Bad Request", render_error_page(str(exc)))
+                return
+
         if path == "/":
             await write_http_response(writer, 200, "OK", render_channel_list(await server_obj.inspect_channels()))
             return
 
+        if path == "/channels.json":
+            body = json.dumps(await server_obj.inspect_channels()).encode("utf-8")
+            await write_http_response(
+                writer,
+                200,
+                "OK",
+                body,
+                content_type="application/json; charset=utf-8",
+            )
+            return
+
         if path.startswith("/channel/"):
+            if path.endswith("/edit"):
+                name = unquote(path.removeprefix("/channel/").removesuffix("/edit"))
+                channel = await server_obj.inspect_channel(name)
+                if channel is None:
+                    await write_http_response(writer, 404, "Not Found", render_not_found(path))
+                    return
+
+                await write_http_response(
+                    writer,
+                    200,
+                    "OK",
+                    render_channel_form(
+                        title="Edit Channel",
+                        action=f"/channel/{quote(name, safe='')}/edit",
+                        name=name,
+                        retained=bytes(channel["retained"]),
+                        old_name=name,
+                    ),
+                )
+                return
+
             name = unquote(path.removeprefix("/channel/"))
             channel = await server_obj.inspect_channel(name)
             if channel is None:
